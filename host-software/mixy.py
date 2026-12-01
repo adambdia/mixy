@@ -1,4 +1,5 @@
 import sys
+from contextlib import ExitStack, closing, contextmanager
 
 import serial
 import serial.tools.list_ports
@@ -161,76 +162,190 @@ def _windows_dial(port):
         sleep(GET_MIXY_PORT_DELAY)
 
 
+@contextmanager
+def _windows_mixer(chat_apps):
+    from ctypes import POINTER, WINFUNCTYPE, WinDLL, WinError, byref, cast
+    from ctypes import c_float, c_long, c_ulong, c_void_p, c_wchar_p
+    from ctypes import create_unicode_buffer, wstring_at
+    from os import getpid
+    from time import monotonic
+    from uuid import UUID
+
+    ole = WinDLL("ole32.dll")
+    ole.CoInitializeEx.argtypes = [c_void_p, c_ulong]
+    ole.CoCreateInstance.argtypes = [c_void_p, c_void_p, c_ulong, c_void_p, c_void_p]
+    ole.CoTaskMemFree.argtypes = [c_void_p]
+    ole.CoTaskMemFree.restype = ole.CoUninitialize.restype = None
+
+    kernel = WinDLL("kernel32.dll")
+    kernel.OpenProcess.argtypes = [c_ulong, c_long, c_ulong]
+    kernel.OpenProcess.restype = c_void_p
+    kernel.QueryFullProcessImageNameW.argtypes = [c_void_p, c_ulong, c_wchar_p, c_void_p]
+    kernel.CloseHandle.argtypes = [c_void_p]
+
+    clsid = UUID("bcde0395-e52f-467c-8e3d-c4579291692e").bytes_le  # MMDeviceEnumerator
+    enumerator_iid = UUID("a95664d2-9614-4f35-a746-de8db63617e6").bytes_le
+    manager_iid = UUID("77aa99a0-1bd6-484f-8bc7-2c654c9a9b6f").bytes_le
+    session_iid = UUID("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d").bytes_le
+    volume_iid = UUID("87ce5498-68d6-44e5-9215-6da47ef883d8").bytes_le
+    vtable = POINTER(POINTER(c_void_p))
+
+    def check(status):
+        if status < 0:
+            raise WinError(status)
+
+    def method(pointer, slot, *types, result=c_long):
+        return WINFUNCTYPE(result, c_void_p, *types)(cast(pointer, vtable)[0][slot])
+
+    def out(pointer, slot, types=(), args=(), result=c_void_p):
+        value = result()
+        check(method(pointer, slot, *types, c_void_p)(pointer, *args, byref(value)))
+        return value.value
+
+    def release(pointer):
+        method(pointer, 2, result=c_ulong)(pointer)
+
+    def acquire(stack, pointer, *signature):
+        ref = out(pointer, *signature)
+        stack.callback(release, ref)
+        return ref
+
+    @contextmanager
+    def connected():
+        try:
+            yield
+        except OSError as exc:
+            # AUDCLNT_E_DEVICE_INVALIDATED or HRESULT_FROM_WIN32(ERROR_NOT_FOUND).
+            if exc.winerror & 0xFFFFFFFF not in (0x88890004, 0x80070490):
+                raise
+
+    def set_level(pointer, level):
+        check(method(pointer, 3, c_float, c_void_p)(pointer, level, None))
+
+    def restore(entry):
+        pointer, _, baseline, last = entry
+        try:
+            with connected():
+                if baseline != last and out(pointer, 4, result=c_float) == last:
+                    set_level(pointer, baseline)
+        finally:
+            release(pointer)
+
+    sessions = {}
+    own_pid = getpid()
+    image = create_unicode_buffer(32768)
+    length = c_ulong()
+    refresh_at = 0
+    previous = None
+
+    def playback_sessions():
+        with ExitStack() as refs:
+            # EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).
+            devices = acquire(refs, enumerator, 3, (c_long, c_ulong), (0, 1))
+            for index in range(out(devices, 3, result=c_ulong)):
+                with connected():
+                    device = acquire(refs, devices, 4, (c_ulong,), (index,))
+                    # Activate(IAudioSessionManager2, CLSCTX_ALL, NULL).
+                    types = (c_void_p, c_ulong, c_void_p)
+                    manager = acquire(refs, device, 3, types, (manager_iid, 23, None))
+                    listing = acquire(refs, manager, 5)
+                    for i in range(out(listing, 3, result=c_long)):
+                        with connected():
+                            control = acquire(refs, listing, 4, (c_long,), (i,))
+                            session = acquire(refs, control, 0, (c_void_p,), (session_iid,))
+                            if out(session, 3, result=c_long) != 2:  # Expired
+                                yield session
+
+    def update(volume):
+        nonlocal refresh_at, previous
+        now = monotonic()
+        changed = volume != previous
+        if now >= refresh_at:
+            refresh_at = now + 0.25
+            missing = set(sessions)
+            with closing(playback_sessions()) as playback:
+                for session in playback:
+                    with connected():
+                        label = out(session, 13)
+                        try:
+                            identifier = wstring_at(label)
+                        finally:
+                            ole.CoTaskMemFree(label)
+                        if identifier in sessions:
+                            missing.discard(identifier)
+                            continue
+                        pid = out(session, 14, result=c_ulong)
+                        if pid == own_pid:  # Don't attenuate Mixy's center cue.
+                            continue
+                        chat = False
+                        process = kernel.OpenProcess(0x1000, 0, pid) if pid else None
+                        if process:
+                            try:
+                                length.value = len(image)
+                                if kernel.QueryFullProcessImageNameW(
+                                    process, 0, image, byref(length),
+                                ):
+                                    name = Path(image.value).name.casefold()
+                                    chat = name.removesuffix(".exe") in chat_apps
+                            finally:
+                                kernel.CloseHandle(process)
+                        pointer = out(session, 0, (c_void_p,), (volume_iid,))
+                        sessions[identifier] = (pointer, chat, None, None)
+            for identifier in missing:
+                restore(sessions.pop(identifier))
+        elif not changed:
+            return False
+
+        previous = volume
+        gains = (volume[0] ** 3, volume[1] ** 3)  # Match the PulseAudio volume curve.
+        for identifier, (pointer, chat, baseline, last) in sessions.items():
+            with connected():
+                level = out(pointer, 4, result=c_float)
+                if level != last:  # First scan or a manual Volume Mixer adjustment.
+                    baseline = level
+                target = c_float(baseline * gains[chat]).value
+                if target != last or level != last:
+                    sessions[identifier] = (pointer, chat, baseline, target)
+                if target != level:
+                    set_level(pointer, target)
+        return changed
+
+    with ExitStack() as refs:
+        check(ole.CoInitializeEx(None, 0))  # COINIT_MULTITHREADED
+        refs.callback(ole.CoUninitialize)
+        pointer = c_void_p()
+        check(ole.CoCreateInstance(clsid, None, 23, enumerator_iid, byref(pointer)))
+        enumerator = pointer.value
+        refs.callback(release, enumerator)
+        try:
+            yield update
+        finally:
+            for entry in sessions.values():
+                refs.callback(restore, entry)
+
+
 def windows_main():
     import argparse
-    from contextlib import closing
-    from ctypes import WinDLL, byref, c_char_p, c_long, c_void_p, sizeof
-    from math import log10
-    import winreg
     import winsound
 
     parser = argparse.ArgumentParser(description="Mix game and chat audio with your Mixy dial.")
     parser.add_argument("--port", help="Override serial port autodetection (e.g. COM4)")
-    args = parser.parse_args()
-    uninstall_key = (
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
-        r"\VB:Voicemeeter {17359A74-1236-5467}"
+    parser.add_argument(
+        "--chat-app", action="append", metavar="EXE",
+        help="Chat executable name; repeat for multiple apps (default: Discord.exe)",
     )
-    dll = "VoicemeeterRemote64.dll" if sizeof(c_void_p) == 8 else "VoicemeeterRemote.dll"
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_LOCAL_MACHINE, uninstall_key, 0,
-            winreg.KEY_READ | winreg.KEY_WOW64_32KEY,
-        ) as key:
-            uninstall, _ = winreg.QueryValueEx(key, "UninstallString")
-        api = WinDLL(str(Path(uninstall.strip('"')).with_name(dll)))
-    except OSError as exc:
-        parser.exit(1, f"Mixy: Install Voicemeeter Banana before starting Mixy ({exc}).\n")
+    args = parser.parse_args()
+    chat_apps = {name.casefold().removesuffix(".exe") for name in args.chat_app or ["Discord"]}
 
-    api.VBVMR_SetParameters.argtypes = [c_char_p]
-    api.VBVMR_GetVoicemeeterType.argtypes = [c_void_p]
-    status = api.VBVMR_Login()
-    if status < 0:
-        parser.exit(1, f"Mixy: Voicemeeter login failed ({status}).\n")
-    if status == 1:
-        print("Waiting for Voicemeeter Banana...", flush=True)
-
-    previous = None
     centered = False
-    edition = c_long()
     pop_file = str(POP_SOUND)
     pop_flags = winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT
     try:
-        with closing(_windows_dial(args.port)) as readings:
+        with _windows_mixer(chat_apps) as update, closing(_windows_dial(args.port)) as readings:
             for dial in readings:
-                if api.VBVMR_IsParametersDirty() < 0:
-                    if previous is not None:
-                        print("Waiting for Voicemeeter Banana...", flush=True)
-                    previous = None
-                    continue
-                if previous is None:
-                    if api.VBVMR_GetVoicemeeterType(byref(edition)) != 0:
-                        continue
-                    if edition.value != 2:
-                        parser.exit(1, "Mixy: Run Voicemeeter Banana, not another edition.\n")
-
                 volume = volume_from_dial(dial)
-                if volume != previous:
-                    script = ""
-                    for strip, level in enumerate(volume, start=3):
-                        # Match the PulseAudio curve, down to Voicemeeter's -60 dB floor.
-                        gain = max(-60, 60 * log10(level)) if level else -60
-                        script += f"Strip[{strip}].Gain={gain:.2f};"
-                        script += f"Strip[{strip}].Mute={int(not level)};"
-                    status = api.VBVMR_SetParameters(script.encode("ascii"))
-                    if status == -2:
-                        previous = None
-                        print("Waiting for Voicemeeter Banana...", flush=True)
-                        continue
-                    if status != 0:
-                        parser.exit(1, f"Mixy: Voicemeeter volume update failed ({status}).\n")
+                if update(volume):
                     print(f"Setting volume: {volume[0]}, {volume[1]}", flush=True)
-                    previous = volume
 
                 in_center = dial_in_deadzone(dial)
                 if in_center and not centered:
@@ -238,5 +353,5 @@ def windows_main():
                 centered = in_center
     except KeyboardInterrupt:
         print("Terminating.", flush=True)
-    finally:
-        api.VBVMR_Logout()
+    except OSError as exc:
+        parser.exit(1, f"Mixy: {exc}\n")
