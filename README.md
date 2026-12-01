@@ -37,10 +37,12 @@ Turn all the way to the left for desktop only, and all the way to the right for 
 py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
-- Plug in the dial and start Mixy from the repo folder:
+- Quit any existing Mixy window first, then start Mixy now and at sign-in:
 ```powershell
-.\.venv\Scripts\python.exe host-software\main.py
+.\.venv\Scripts\python.exe host-software\main.py --enable-startup
 ```
+- Plug in the dial. Mixy waits in the notification area and reconnects when
+  you plug it back in. Unplugging restores app volumes.
 - If Mixy can't find the dial, check **Ports (COM & LPT)** in Device Manager
   and append `--port COM4` (replace `COM4` with your port).
 - Discord is the default chat app. To use another app, append `--chat-app App.exe`.
@@ -48,8 +50,18 @@ py -m venv .venv
 - Use **Settings → System → Sound → Volume mixer** to check that the dial changes
   the app volumes. No Voicemeeter or extra drivers are needed. Apps that share
   the same audio session can't be mixed separately.
-- Press Ctrl+C to stop Mixy and restore the app volumes. A forced stop can
-  leave the adjusted volumes in Windows Volume Mixer.
+- Right-click the Mixy icon in the notification area and select **Quit Mixy**
+  to restore app volumes and exit. The icon may be under **Show hidden icons**.
+- Find **Mixy** under **Task Manager → Startup apps**. The running process is
+  `pythonw.exe` under **Details**, with `main.py --background` in its command
+  line. It isn't a Windows service.
+- To remove automatic startup:
+```powershell
+.\.venv\Scripts\python.exe host-software\main.py --disable-startup
+```
+- To run in the foreground instead, quit the tray copy and run the script
+  without `--enable-startup`. Press Ctrl+C to stop cleanly. Ending the task
+  in Task Manager can leave adjusted volumes in Windows Volume Mixer.
 - Done!
 
 ### Linux
