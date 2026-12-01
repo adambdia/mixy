@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
 
+import sys
+
+if sys.platform == "win32":
+    import mixy
+
+    sys.exit(mixy.windows_main())
+
 import pulsectl
 import serial
 import mixy

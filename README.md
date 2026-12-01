@@ -29,6 +29,34 @@ Turn all the way to the left for desktop only, and all the way to the right for 
 - Upload code to board from the firmware folder with platformio
 
 ## Setup Software
+
+### Windows
+
+1. Install [Voicemeeter Banana](https://vb-audio.com/Voicemeeter/banana.htm),
+   reboot, and launch **Voicemeeter Banana**.
+2. In Banana, set hardware output **A1** to your headphones or speakers and enable
+   **A1** on both virtual input strips (**VAIO** and **AUX**).
+3. In Windows Sound settings, make **Voicemeeter Input** the default playback
+   device. In your chat app, choose **Voicemeeter AUX Input** for speaker output
+   and keep your microphone selected for input. Apps routed directly to your
+   headphones bypass the dial.
+4. Plug in the dial. From the Mixy folder in PowerShell, run:
+
+   ```powershell
+   py -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   .\.venv\Scripts\python.exe host-software\main.py
+   ```
+
+   If autodetection fails, find the dial's COM port under **Ports (COM & LPT)**
+   in Device Manager and append `--port COM4` (replace `COM4` with your port).
+   Leave Banana and Mixy running while using the dial. Press Ctrl+C to stop Mixy.
+
+Mixy controls the gain and mute of the two virtual input strips. Use **A1** for
+overall listening volume. No firmware changes are needed.
+
+### Linux
+
 - Create a venv and install packages from `requirements.txt`
 - Add yourself to the dialout group with `sudo usermod -aG dialout $USER`
 - Create a mixy.service file in `/home/USER/.config/systemd/user` with the following contents
