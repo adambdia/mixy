@@ -1,5 +1,5 @@
 import sys
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 
 import serial
 import serial.tools.list_ports
@@ -121,12 +121,10 @@ def _windows_host(tray):
         fn.restype, fn.argtypes = result, types
         return fn
 
-    class WindowClass(Structure):
-        _fields_ = [
-            ("style", uint), ("proc", wndproc), ("class_extra", w.INT), ("wnd_extra", w.INT),
-            ("instance", ptr), ("icon", ptr), ("cursor", ptr), ("brush", ptr),
-            ("menu", text), ("name", text),
-        ]
+    def checked(result):
+        if not result:
+            raise WinError(get_last_error())
+        return result
 
     class TrayIcon(Structure):
         _fields_ = [
@@ -137,12 +135,13 @@ def _windows_host(tray):
             ("guid", c_ubyte * 16), ("balloon_icon", ptr),
         ]
 
-    default_proc = bind(user, "DefWindowProcW", c_ssize_t, hwnd, uint, w.WPARAM, w.LPARAM)
-    module = bind(kernel, "GetModuleHandleW", ptr, text)(None)
+    call_proc = bind(user, "CallWindowProcW", c_ssize_t, ptr, hwnd, uint, w.WPARAM, w.LPARAM)
+    set_proc = bind(
+        user, "SetWindowLongPtrW" if sizeof(ptr) == 8 else "SetWindowLongW",
+        ptr, hwnd, w.INT, wndproc,
+    )
     close_handle = bind(kernel, "CloseHandle", w.BOOL, ptr)
     create_mutex = bind(kernel, "CreateMutexW", ptr, ptr, w.BOOL, text)
-    register = bind(user, "RegisterClassW", w.WORD, ptr)
-    unregister = bind(user, "UnregisterClassW", w.BOOL, text, ptr)
     create_window = bind(
         user, "CreateWindowExW", hwnd,
         w.DWORD, text, text, w.DWORD, w.INT, w.INT, w.INT, w.INT, hwnd, ptr, ptr, ptr,
@@ -155,18 +154,17 @@ def _windows_host(tray):
     )
     running = True
     ports_changed = False
-    msg = w.MSG()
-    icon = TrayIcon(size=sizeof(TrayIcon), id=1, flags=0x87, callback=0x8001, version=4)
-    icon.tip = "Mixy: waiting for dial"
-    taskbar_created = 0
+    msg = byref(w.MSG())
 
     if tray:
         notify = bind(WinDLL("shell32.dll"), "Shell_NotifyIconW", w.BOOL, w.DWORD, ptr)
         taskbar_created = bind(user, "RegisterWindowMessageW", uint, text)("TaskbarCreated")
-        icon.icon = bind(user, "LoadIconW", ptr, ptr, ptr)(None, 32512)  # IDI_APPLICATION
-        create_menu = bind(user, "CreatePopupMenu", ptr)
-        append_menu = bind(user, "AppendMenuW", w.BOOL, ptr, uint, c_size_t, text)
-        destroy_menu = bind(user, "DestroyMenu", w.BOOL, ptr)
+        icon = TrayIcon(
+            size=sizeof(TrayIcon), id=1, flags=0x87, callback=0x8001, version=4,
+            icon=bind(user, "LoadIconW", ptr, ptr, ptr)(None, 32512),  # IDI_APPLICATION
+            tip="Mixy: waiting for dial",
+        )
+        icon_data = byref(icon)
         foreground = bind(user, "SetForegroundWindow", w.BOOL, hwnd)
         cursor = bind(user, "GetCursorPos", w.BOOL, ptr)
         track_menu = bind(
@@ -175,8 +173,8 @@ def _windows_host(tray):
         post = bind(user, "PostMessageW", w.BOOL, hwnd, uint, w.WPARAM, w.LPARAM)
 
     def add_icon():
-        if notify(0, byref(icon)):  # NIM_ADD; Explorer may still be starting at sign-in.
-            notify(4, byref(icon))  # NIM_SETVERSION
+        if notify(0, icon_data):  # NIM_ADD; Explorer may still be starting at sign-in.
+            notify(4, icon_data)  # NIM_SETVERSION
 
     @wndproc
     def on_message(window, message, wp, lp):
@@ -187,30 +185,26 @@ def _windows_host(tray):
         if message == 0x219:  # WM_DEVICECHANGE; serial port changes are broadcast.
             ports_changed = True
             return 1
-        if tray and icon.window and message == taskbar_created:
+        if tray and message == taskbar_created:
             add_icon()
             return 0
         if tray and message == icon.callback and (lp & 0xFFFF) in (0x7B, 0x401):
             # WM_CONTEXTMENU or NIN_KEYSELECT.
-            menu = create_menu()
-            if menu:
-                point = w.POINT()
-                cursor(byref(point))
-                append_menu(menu, 0, 1, "Quit Mixy")
-                foreground(window)
-                if track_menu(menu, 0x182, point.x, point.y, 0, window, None) == 1:
-                    running = False
-                post(window, 0, 0, 0)  # Let the next tray menu take focus.
-                destroy_menu(menu)
+            point = w.POINT()
+            cursor(byref(point))
+            foreground(window)
+            if track_menu(menu, 0x182, point.x, point.y, 0, window, None) == 1:
+                running = False
+            post(window, 0, 0, 0)  # Let the next tray menu take focus.
             return 0
-        return default_proc(window, message, wp, lp)
+        return call_proc(default_proc, window, message, wp, lp)
 
     def wait(seconds=0):
         nonlocal ports_changed
         deadline = monotonic() + seconds
         while running:
-            while running and peek(byref(msg), None, 0, 0, 1):  # PM_REMOVE
-                dispatch(byref(msg))
+            while running and peek(msg, None, 0, 0, 1):  # PM_REMOVE
+                dispatch(msg)
             remaining = deadline - monotonic()
             if not running or ports_changed or remaining <= 0:
                 ports_changed = False
@@ -221,28 +215,27 @@ def _windows_host(tray):
     def set_status(connected):
         if tray:
             icon.tip = "Mixy: dial connected" if connected else "Mixy: waiting for dial"
-            notify(1, byref(icon))  # NIM_MODIFY
+            notify(1, icon_data)  # NIM_MODIFY
 
     with ExitStack() as refs:
         set_last_error(0)
-        mutex = create_mutex(None, False, r"Local\Mixy.AudioDial")
-        if not mutex:
-            raise WinError(get_last_error())
+        mutex = checked(create_mutex(None, False, r"Local\Mixy.AudioDial"))
         refs.callback(close_handle, mutex)
         if get_last_error() == 183:  # ERROR_ALREADY_EXISTS
             raise OSError("Mixy is already running. Quit the other copy before starting this one.")
-        cls = WindowClass(proc=on_message, instance=module, name="Mixy.AudioDial")
-        if not register(byref(cls)):
-            raise WinError(get_last_error())
-        refs.callback(unregister, cls.name, module)
-        window = create_window(0, cls.name, "Mixy", 0, 0, 0, 0, 0, None, None, module, None)
-        if not window:
-            raise WinError(get_last_error())
+        window = checked(create_window(
+            0, "Static", "Mixy", 0, 0, 0, 0, 0, None, None, None, None,
+        ))
         refs.callback(destroy_window, window)
+        default_proc = checked(set_proc(window, -4, on_message))  # GWLP_WNDPROC
         if tray:
+            menu = checked(bind(user, "CreatePopupMenu", ptr)())
+            refs.callback(bind(user, "DestroyMenu", w.BOOL, ptr), menu)
+            append = bind(user, "AppendMenuW", w.BOOL, ptr, uint, c_size_t, text)
+            checked(append(menu, 0, 1, "Quit Mixy"))
             icon.window = window
             add_icon()
-            refs.callback(notify, 2, byref(icon))  # NIM_DELETE
+            refs.callback(notify, 2, icon_data)  # NIM_DELETE
         yield wait, set_status
 
 
@@ -267,22 +260,21 @@ def _windows_dial(port, wait):
         device = port
         if device is None:
             for info in serial.tools.list_ports.comports():
-                if "mixy Audio Dial" in info.description:
-                    device = info.device
-                    break
-                if info.vid is None or info.pid is None or not info.serial_number:
-                    continue
-                # usbser exposes the interface name, not the USB parent's product name.
-                instance = f"USB\\VID_{info.vid:04X}&PID_{info.pid:04X}\\{info.serial_number}"
-                if cfgmgr.CM_Locate_DevNodeW(byref(node), instance, 0) != 0:
-                    continue
-                size.value = sizeof(description)
-                status = cfgmgr.CM_Get_DevNode_PropertyW(
-                    node, description_key, byref(prop_type), description, byref(size), 0,
-                )
-                if status == 0 and description.value == "mixy Audio Dial":
-                    device = info.device
-                    break
+                if "mixy Audio Dial" not in info.description:
+                    if info.vid is None or info.pid is None or not info.serial_number:
+                        continue
+                    # usbser exposes the interface name, not the USB parent's product name.
+                    instance = f"USB\\VID_{info.vid:04X}&PID_{info.pid:04X}\\{info.serial_number}"
+                    if cfgmgr.CM_Locate_DevNodeW(byref(node), instance, 0) != 0:
+                        continue
+                    size.value = sizeof(description)
+                    status = cfgmgr.CM_Get_DevNode_PropertyW(
+                        node, description_key, byref(prop_type), description, byref(size), 0,
+                    )
+                    if status != 0 or description.value != "mixy Audio Dial":
+                        continue
+                device = info.device
+                break
 
         if device is None:
             print("Mixy not found, trying again...", flush=True)
@@ -433,8 +425,7 @@ def _windows_mixer(chat_apps):
                         if pid == own_pid:  # Don't attenuate Mixy's center cue.
                             continue
                         chat = False
-                        process = kernel.OpenProcess(0x1000, 0, pid) if pid else None
-                        if process:
+                        if pid and (process := kernel.OpenProcess(0x1000, 0, pid)):
                             try:
                                 length.value = len(image)
                                 if kernel.QueryFullProcessImageNameW(
@@ -481,6 +472,7 @@ def _windows_mixer(chat_apps):
 
 def windows_main():
     import argparse
+    from itertools import groupby
     import winsound
 
     parser = argparse.ArgumentParser(description="Mix game and chat audio with your Mixy dial.")
@@ -496,7 +488,6 @@ def windows_main():
     args = parser.parse_args()
     chat_apps = {name.casefold().removesuffix(".exe") for name in args.chat_app or ["Discord"]}
 
-    centered = False
     pop_file = str(POP_SOUND)
     pop_flags = winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT
     try:
@@ -504,14 +495,11 @@ def windows_main():
             from subprocess import Popen, list2cmdline
             import winreg
 
+            hive, access = winreg.HKEY_CURRENT_USER, winreg.KEY_SET_VALUE
             run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
             if args.disable_startup:
-                try:
-                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key, 0,
-                                        winreg.KEY_SET_VALUE) as key:
-                        winreg.DeleteValue(key, "Mixy")
-                except FileNotFoundError:
-                    pass
+                with suppress(FileNotFoundError), winreg.OpenKey(hive, run_key, 0, access) as key:
+                    winreg.DeleteValue(key, "Mixy")
                 print("Mixy will no longer start at sign-in. Use Quit Mixy to stop it now.")
                 return
             pythonw = Path(sys.executable).with_name("pythonw.exe")
@@ -525,34 +513,29 @@ def windows_main():
             value = list2cmdline(command)
             if len(value.encode("utf-16-le")) // 2 > 260:
                 raise OSError("Move Mixy to a shorter path or use fewer startup arguments.")
-            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, run_key, 0,
-                                    winreg.KEY_SET_VALUE) as key:
+            with winreg.CreateKeyEx(hive, run_key, 0, access) as key:
                 winreg.SetValueEx(key, "Mixy", 0, winreg.REG_SZ, value)
             Popen(command)
             print("Mixy starts at sign-in. Look for the Mixy icon in the notification area.")
             return
 
-        with _windows_host(args.background) as (wait, set_status), ExitStack() as mixer:
-            update = None
+        with _windows_host(args.background) as (wait, set_status):
             with closing(_windows_dial(args.port, wait)) as readings:
-                for dial in readings:
-                    if dial is None:
-                        mixer.close()
-                        set_status(False)
-                        update = None
-                        centered = False
-                        continue
-                    if update is None:
-                        update = mixer.enter_context(_windows_mixer(chat_apps))
+                for sample_type, samples in groupby(readings, key=type):
+                    if sample_type is not int:
+                        continue  # None separates physical connections.
+                    with _windows_mixer(chat_apps) as update:
                         set_status(True)
-                    volume = volume_from_dial(dial)
-                    if update(volume):
-                        print(f"Setting volume: {volume[0]}, {volume[1]}", flush=True)
-
-                    in_center = dial_in_deadzone(dial)
-                    if in_center and not centered:
-                        winsound.PlaySound(pop_file, pop_flags)
-                    centered = in_center
+                        centered = False
+                        for dial in samples:
+                            volume = volume_from_dial(dial)
+                            if update(volume):
+                                print(f"Setting volume: {volume[0]}, {volume[1]}", flush=True)
+                            in_center = dial_in_deadzone(dial)
+                            if in_center and not centered:
+                                winsound.PlaySound(pop_file, pop_flags)
+                            centered = in_center
+                    set_status(False)
     except KeyboardInterrupt:
         print("Terminating.", flush=True)
     except OSError as exc:
