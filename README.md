@@ -29,9 +29,6 @@ Turn all the way to the left for desktop only, and all the way to the right for 
 - Upload code to board from the firmware folder with platformio
 
 ## Setup Software
-
-### Linux
-
 - Create a venv and install packages from `requirements.txt`
 - Add yourself to the dialout group with `sudo usermod -aG dialout $USER`
 - Create a mixy.service file in `/home/USER/.config/systemd/user` with the following contents
@@ -64,17 +61,23 @@ systemctl --user start mixy.service
 
 ### Windows
 
-- Create a venv and install packages from `requirements.txt` in PowerShell:
+- Install CMake 3.21 or newer and Visual Studio Build Tools with **Desktop
+  development with C++**, then build from PowerShell:
 ```powershell
-py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+cmake -S host-software -B build
+cmake --build build --config Release
 ```
-- Stop any running copy of Mixy first, then start Mixy now and at sign-in:
+- If you're upgrading from the Python Windows version, stop it before updating
+  with `.\.venv\Scripts\python.exe host-software\main.py --quit`. Then start the
+  native version now and at sign-in:
 ```powershell
-.\.venv\Scripts\python.exe host-software\main.py --enable-startup
+.\build\bin\mixy.exe --enable-startup
 ```
 - Plug in the dial. Mixy runs in the background with no window or tray icon.
   It reconnects when you plug the dial back in. Unplugging restores app volumes.
+- Dial readings from 49 to 51 leave both sides at their normal app volumes.
+  A pop signals entry into this range. Mixy releases its audio sessions if the
+  dial stays centered and resumes mixing when you move away.
 - If Mixy can't find the dial, check **Ports (COM & LPT)** in Device Manager
   and append `--port COM4` (replace `COM4` with your port).
 - Discord is the default chat app. To use another app, append `--chat-app App.exe`.
@@ -84,17 +87,16 @@ py -m venv .venv
   the same audio session can't be mixed separately.
 - To stop Mixy and restore app volumes:
 ```powershell
-.\.venv\Scripts\python.exe host-software\main.py --quit
+.\build\bin\mixy.exe --quit
 ```
-- Find **Mixy** under **Task Manager → Startup apps**. The running process is
-  `pythonw.exe` under **Details**, with `main.py --background` in its command
-  line. It isn't a Windows service.
+- Find **Mixy** under **Task Manager → Startup apps**. The background process is
+  `mixyd.exe` under **Details**. It isn't a Windows service.
 - To remove automatic startup:
 ```powershell
-.\.venv\Scripts\python.exe host-software\main.py --disable-startup
+.\build\bin\mixy.exe --disable-startup
 ```
 - To run once without enabling startup, pass `--background` for a windowless
   launch or no mode flag to run in the foreground. Press Ctrl+C to stop the
-  foreground copy cleanly. Ending the task
-  in Task Manager can leave adjusted volumes in Windows Volume Mixer.
+  foreground copy cleanly. Ending the task in Task Manager can leave adjusted
+  volumes in Windows Volume Mixer.
 - Done!
