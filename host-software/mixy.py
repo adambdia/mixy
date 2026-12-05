@@ -19,6 +19,7 @@ BASEDIR = Path(__file__).resolve().parent
 POP_SOUND = BASEDIR / "pop.wav"
 POP_DEADZONE = 5
 in_deadzone = False
+_WINDOWS_HOST_NAME = "Mixy.AudioDial"
 
 
 def dial_in_deadzone(dial):
@@ -104,9 +105,9 @@ def play_pop():
 
 
 @contextmanager
-def _windows_host(tray):
-    from ctypes import Structure, WINFUNCTYPE, WinDLL, WinError, byref, c_ssize_t
-    from ctypes import c_size_t, c_ubyte, c_void_p, c_wchar, get_last_error, set_last_error, sizeof
+def _windows_host():
+    from ctypes import WINFUNCTYPE, WinDLL, WinError, byref, c_ssize_t
+    from ctypes import c_void_p, get_last_error, set_last_error, sizeof
     from ctypes import wintypes as w
     from time import monotonic
 
@@ -125,15 +126,6 @@ def _windows_host(tray):
         if not result:
             raise WinError(get_last_error())
         return result
-
-    class TrayIcon(Structure):
-        _fields_ = [
-            ("size", w.DWORD), ("window", hwnd), ("id", uint), ("flags", uint),
-            ("callback", uint), ("icon", ptr), ("tip", c_wchar * 128),
-            ("state", w.DWORD), ("state_mask", w.DWORD), ("info", c_wchar * 256),
-            ("version", uint), ("info_title", c_wchar * 64), ("info_flags", w.DWORD),
-            ("guid", c_ubyte * 16), ("balloon_icon", ptr),
-        ]
 
     call_proc = bind(user, "CallWindowProcW", c_ssize_t, ptr, hwnd, uint, w.WPARAM, w.LPARAM)
     set_proc = bind(
@@ -156,26 +148,6 @@ def _windows_host(tray):
     ports_changed = False
     msg = byref(w.MSG())
 
-    if tray:
-        notify = bind(WinDLL("shell32.dll"), "Shell_NotifyIconW", w.BOOL, w.DWORD, ptr)
-        taskbar_created = bind(user, "RegisterWindowMessageW", uint, text)("TaskbarCreated")
-        icon = TrayIcon(
-            size=sizeof(TrayIcon), id=1, flags=0x87, callback=0x8001, version=4,
-            icon=bind(user, "LoadIconW", ptr, ptr, ptr)(None, 32512),  # IDI_APPLICATION
-            tip="Mixy: waiting for dial",
-        )
-        icon_data = byref(icon)
-        foreground = bind(user, "SetForegroundWindow", w.BOOL, hwnd)
-        cursor = bind(user, "GetCursorPos", w.BOOL, ptr)
-        track_menu = bind(
-            user, "TrackPopupMenu", w.BOOL, ptr, uint, w.INT, w.INT, w.INT, hwnd, ptr,
-        )
-        post = bind(user, "PostMessageW", w.BOOL, hwnd, uint, w.WPARAM, w.LPARAM)
-
-    def add_icon():
-        if notify(0, icon_data):  # NIM_ADD; Explorer may still be starting at sign-in.
-            notify(4, icon_data)  # NIM_SETVERSION
-
     @wndproc
     def on_message(window, message, wp, lp):
         nonlocal running, ports_changed
@@ -185,18 +157,6 @@ def _windows_host(tray):
         if message == 0x219:  # WM_DEVICECHANGE; serial port changes are broadcast.
             ports_changed = True
             return 1
-        if tray and message == taskbar_created:
-            add_icon()
-            return 0
-        if tray and message == icon.callback and (lp & 0xFFFF) in (0x7B, 0x401):
-            # WM_CONTEXTMENU or NIN_KEYSELECT.
-            point = w.POINT()
-            cursor(byref(point))
-            foreground(window)
-            if track_menu(menu, 0x182, point.x, point.y, 0, window, None) == 1:
-                running = False
-            post(window, 0, 0, 0)  # Let the next tray menu take focus.
-            return 0
         return call_proc(default_proc, window, message, wp, lp)
 
     def wait(seconds=0):
@@ -212,31 +172,36 @@ def _windows_host(tray):
             wait_for_message(0, None, False, max(1, int(remaining * 1000)), 0x4FF)
         return running
 
-    def set_status(connected):
-        if tray:
-            icon.tip = "Mixy: dial connected" if connected else "Mixy: waiting for dial"
-            notify(1, icon_data)  # NIM_MODIFY
-
     with ExitStack() as refs:
         set_last_error(0)
-        mutex = checked(create_mutex(None, False, r"Local\Mixy.AudioDial"))
+        mutex = checked(create_mutex(None, False, rf"Local\{_WINDOWS_HOST_NAME}"))
         refs.callback(close_handle, mutex)
         if get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-            raise OSError("Mixy is already running. Quit the other copy before starting this one.")
+            raise OSError("Mixy is already running. Use --quit to stop it first.")
         window = checked(create_window(
-            0, "Static", "Mixy", 0, 0, 0, 0, 0, None, None, None, None,
+            0, "Static", _WINDOWS_HOST_NAME, 0, 0, 0, 0, 0, None, None, None, None,
         ))
         refs.callback(destroy_window, window)
         default_proc = checked(set_proc(window, -4, on_message))  # GWLP_WNDPROC
-        if tray:
-            menu = checked(bind(user, "CreatePopupMenu", ptr)())
-            refs.callback(bind(user, "DestroyMenu", w.BOOL, ptr), menu)
-            append = bind(user, "AppendMenuW", w.BOOL, ptr, uint, c_size_t, text)
-            checked(append(menu, 0, 1, "Quit Mixy"))
-            icon.window = window
-            add_icon()
-            refs.callback(notify, 2, icon_data)  # NIM_DELETE
-        yield wait, set_status
+        yield wait
+
+
+def _stop_windows_host():
+    from ctypes import WinDLL, WinError, get_last_error
+    from ctypes import wintypes as w
+
+    user = WinDLL("user32.dll", use_last_error=True)
+    find = user.FindWindowW
+    find.argtypes, find.restype = (w.LPCWSTR, w.LPCWSTR), w.HWND
+    window = find("Static", _WINDOWS_HOST_NAME)
+    if not window:
+        return False
+
+    post = user.PostMessageW
+    post.argtypes, post.restype = (w.HWND, w.UINT, w.WPARAM, w.LPARAM), w.BOOL
+    if not post(window, 0x10, 0, 0):  # WM_CLOSE
+        raise WinError(get_last_error())
+    return True
 
 
 def _windows_dial(port, wait):
@@ -482,17 +447,21 @@ def windows_main():
         help="Chat executable name; repeat for multiple apps (default: Discord.exe)",
     )
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--background", action="store_true", help="Show Mixy in the notification area")
+    mode.add_argument("--background", action="store_true", help="Run without a console window")
     mode.add_argument("--enable-startup", action="store_true", help="Start Mixy now and at sign-in")
     mode.add_argument("--disable-startup", action="store_true", help="Remove Mixy from Startup apps")
+    mode.add_argument("--quit", action="store_true", help="Stop the running copy of Mixy")
     args = parser.parse_args()
     chat_apps = {name.casefold().removesuffix(".exe") for name in args.chat_app or ["Discord"]}
 
     pop_file = str(POP_SOUND)
     pop_flags = winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT
     try:
+        if args.quit:
+            print("Stopping Mixy." if _stop_windows_host() else "Mixy is not running.")
+            return
+
         if args.enable_startup or args.disable_startup:
-            from subprocess import Popen, list2cmdline
             import winreg
 
             hive, access = winreg.HKEY_CURRENT_USER, winreg.KEY_SET_VALUE
@@ -500,9 +469,14 @@ def windows_main():
             if args.disable_startup:
                 with suppress(FileNotFoundError), winreg.OpenKey(hive, run_key, 0, access) as key:
                     winreg.DeleteValue(key, "Mixy")
-                print("Mixy will no longer start at sign-in. Use Quit Mixy to stop it now.")
+                print("Mixy will no longer start at sign-in. Use --quit to stop it now.")
                 return
-            pythonw = Path(sys.executable).with_name("pythonw.exe")
+
+        executable = Path(sys.executable)
+        if args.enable_startup or (args.background and executable.name.casefold() != "pythonw.exe"):
+            from subprocess import Popen, list2cmdline
+
+            pythonw = executable.with_name("pythonw.exe")
             if not pythonw.is_file():
                 raise OSError(f"Can't find the windowless Python launcher at {pythonw}.")
             command = [str(pythonw), str(BASEDIR / "main.py"), "--background"]
@@ -510,22 +484,23 @@ def windows_main():
                 command.extend(("--port", args.port))
             for app in args.chat_app or ():
                 command.extend(("--chat-app", app))
-            value = list2cmdline(command)
-            if len(value.encode("utf-16-le")) // 2 > 260:
-                raise OSError("Move Mixy to a shorter path or use fewer startup arguments.")
-            with winreg.CreateKeyEx(hive, run_key, 0, access) as key:
-                winreg.SetValueEx(key, "Mixy", 0, winreg.REG_SZ, value)
+            if args.enable_startup:
+                value = list2cmdline(command)
+                if len(value.encode("utf-16-le")) // 2 > 260:
+                    raise OSError("Move Mixy to a shorter path or use fewer startup arguments.")
+                with winreg.CreateKeyEx(hive, run_key, 0, access) as key:
+                    winreg.SetValueEx(key, "Mixy", 0, winreg.REG_SZ, value)
             Popen(command)
-            print("Mixy starts at sign-in. Look for the Mixy icon in the notification area.")
+            if args.enable_startup:
+                print("Mixy is set to run in the background now and at sign-in.")
             return
 
-        with _windows_host(args.background) as (wait, set_status):
+        with _windows_host() as wait:
             with closing(_windows_dial(args.port, wait)) as readings:
                 for sample_type, samples in groupby(readings, key=type):
                     if sample_type is not int:
                         continue  # None separates physical connections.
                     with _windows_mixer(chat_apps) as update:
-                        set_status(True)
                         centered = False
                         for dial in samples:
                             volume = volume_from_dial(dial)
@@ -535,7 +510,6 @@ def windows_main():
                             if in_center and not centered:
                                 winsound.PlaySound(pop_file, pop_flags)
                             centered = in_center
-                    set_status(False)
     except KeyboardInterrupt:
         print("Terminating.", flush=True)
     except OSError as exc:

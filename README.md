@@ -30,40 +30,6 @@ Turn all the way to the left for desktop only, and all the way to the right for 
 
 ## Setup Software
 
-### Windows
-
-- Create a venv and install packages from `requirements.txt` in PowerShell:
-```powershell
-py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-- Quit any existing Mixy window first, then start Mixy now and at sign-in:
-```powershell
-.\.venv\Scripts\python.exe host-software\main.py --enable-startup
-```
-- Plug in the dial. Mixy waits in the notification area and reconnects when
-  you plug it back in. Unplugging restores app volumes.
-- If Mixy can't find the dial, check **Ports (COM & LPT)** in Device Manager
-  and append `--port COM4` (replace `COM4` with your port).
-- Discord is the default chat app. To use another app, append `--chat-app App.exe`.
-  Repeat `--chat-app` to include more than one.
-- Use **Settings → System → Sound → Volume mixer** to check that the dial changes
-  the app volumes. No Voicemeeter or extra drivers are needed. Apps that share
-  the same audio session can't be mixed separately.
-- Right-click the Mixy icon in the notification area and select **Quit Mixy**
-  to restore app volumes and exit. The icon may be under **Show hidden icons**.
-- Find **Mixy** under **Task Manager → Startup apps**. The running process is
-  `pythonw.exe` under **Details**, with `main.py --background` in its command
-  line. It isn't a Windows service.
-- To remove automatic startup:
-```powershell
-.\.venv\Scripts\python.exe host-software\main.py --disable-startup
-```
-- To run in the foreground instead, quit the tray copy and run the script
-  without `--enable-startup`. Press Ctrl+C to stop cleanly. Ending the task
-  in Task Manager can leave adjusted volumes in Windows Volume Mixer.
-- Done!
-
 ### Linux
 
 - Create a venv and install packages from `requirements.txt`
@@ -94,4 +60,41 @@ systemctl --user start mixy.service
 - Find your speakers/headphones with `pactl list sinks short | grep -v mixy` and replace the one in `99-mixy-sinks.conf` at `target.object = "YOURDEVICE"`
 - Copy or symlink the conf file with `ln -sf /home/adam/Documents/mixy/host-software/99-mixy-sinks.conf ~/.config/pipewire/pipewire.conf.d/99-mixy-sinks.conf` then log out and back in
 - Use something like [pavucontrol](https://flathub.org/en/apps/org.pulseaudio.pavucontrol) to make sure all the audio devices are pointing to the right places
+- Done!
+
+### Windows
+
+- Create a venv and install packages from `requirements.txt` in PowerShell:
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+- Stop any running copy of Mixy first, then start Mixy now and at sign-in:
+```powershell
+.\.venv\Scripts\python.exe host-software\main.py --enable-startup
+```
+- Plug in the dial. Mixy runs in the background with no window or tray icon.
+  It reconnects when you plug the dial back in. Unplugging restores app volumes.
+- If Mixy can't find the dial, check **Ports (COM & LPT)** in Device Manager
+  and append `--port COM4` (replace `COM4` with your port).
+- Discord is the default chat app. To use another app, append `--chat-app App.exe`.
+  Repeat `--chat-app` to include more than one.
+- Use **Settings → System → Sound → Volume mixer** to check that the dial changes
+  the app volumes. No Voicemeeter or extra drivers are needed. Apps that share
+  the same audio session can't be mixed separately.
+- To stop Mixy and restore app volumes:
+```powershell
+.\.venv\Scripts\python.exe host-software\main.py --quit
+```
+- Find **Mixy** under **Task Manager → Startup apps**. The running process is
+  `pythonw.exe` under **Details**, with `main.py --background` in its command
+  line. It isn't a Windows service.
+- To remove automatic startup:
+```powershell
+.\.venv\Scripts\python.exe host-software\main.py --disable-startup
+```
+- To run once without enabling startup, pass `--background` for a windowless
+  launch or no mode flag to run in the foreground. Press Ctrl+C to stop the
+  foreground copy cleanly. Ending the task
+  in Task Manager can leave adjusted volumes in Windows Volume Mixer.
 - Done!
