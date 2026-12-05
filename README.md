@@ -58,3 +58,45 @@ systemctl --user start mixy.service
 - Copy or symlink the conf file with `ln -sf /home/adam/Documents/mixy/host-software/99-mixy-sinks.conf ~/.config/pipewire/pipewire.conf.d/99-mixy-sinks.conf` then log out and back in
 - Use something like [pavucontrol](https://flathub.org/en/apps/org.pulseaudio.pavucontrol) to make sure all the audio devices are pointing to the right places
 - Done!
+
+### Windows
+
+- Install CMake 3.21 or newer and Visual Studio Build Tools with **Desktop
+  development with C++**, then build from PowerShell:
+```powershell
+cmake -S host-software -B build
+cmake --build build --config Release
+```
+- If you're upgrading from the Python Windows version, stop it before updating
+  with `.\.venv\Scripts\python.exe host-software\main.py --quit`. Then start the
+  native version now and at sign-in:
+```powershell
+.\build\bin\mixy.exe --enable-startup
+```
+- Plug in the dial. Mixy runs in the background with no window or tray icon.
+  It reconnects when you plug the dial back in. Unplugging restores app volumes.
+- Dial readings from 49 to 51 leave both sides at their normal app volumes.
+  A pop signals entry into this range. Mixy releases its audio sessions if the
+  dial stays centered and resumes mixing when you move away.
+- If Mixy can't find the dial, check **Ports (COM & LPT)** in Device Manager
+  and append `--port COM4` (replace `COM4` with your port).
+- Discord is the default chat app. To use another app, append `--chat-app App.exe`.
+  Repeat `--chat-app` to include more than one.
+- Use **Settings → System → Sound → Volume mixer** to check that the dial changes
+  the app volumes. No Voicemeeter or extra drivers are needed. Apps that share
+  the same audio session can't be mixed separately.
+- To stop Mixy and restore app volumes:
+```powershell
+.\build\bin\mixy.exe --quit
+```
+- Find **Mixy** under **Task Manager → Startup apps**. The background process is
+  `mixyd.exe` under **Details**. It isn't a Windows service.
+- To remove automatic startup:
+```powershell
+.\build\bin\mixy.exe --disable-startup
+```
+- To run once without enabling startup, pass `--background` for a windowless
+  launch or no mode flag to run in the foreground. Press Ctrl+C to stop the
+  foreground copy cleanly. Ending the task in Task Manager can leave adjusted
+  volumes in Windows Volume Mixer.
+- Done!
